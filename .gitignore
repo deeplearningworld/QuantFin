@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# PyTorch weights (can be large)
+backend/models/*.pt
+backend/models/*.pth
+
+# Collected market data
+backend/data/*.jsonl
+
+# Node
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+
+# Env secrets — never commit real values
+frontend/.env.local
+backend/.env
+.env
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/settings.json
+.idea/
+*.swp

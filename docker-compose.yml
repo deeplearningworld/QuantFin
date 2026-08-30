@@ -1,0 +1,23 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8765:8765"
+    environment:
+      BACKEND_PORT: "8765"
+      DATA_SOURCE: "${DATA_SOURCE:-sim}"
+    volumes:
+      - ./backend/models:/app/models   # persist trained weights
+      - ./backend/data:/app/data       # persist collected data
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:3000"
+    environment:
+      # Browser connects directly to host port — not through Docker network
+      NEXT_PUBLIC_WS_URL: "ws://localhost:8765"
+    depends_on:
+      - backend
+    restart: unless-stopped
