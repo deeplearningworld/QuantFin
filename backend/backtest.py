@@ -6,6 +6,10 @@ Simulates live trading with realistic Binance transaction costs:
   - Spread cost: half-spread per entry and exit
   - Round-trip:  ~8–10 bps total depending on spread
 
+Strategy: fixed-horizon — enter on signal tick, exit after exactly
+`lookahead` ticks (matching the model's training objective). Trades are
+non-overlapping: after entry at tick i, no new entry before tick i+lookahead.
+
 Metrics reported (quant-standard):
   Sharpe ratio, Sortino ratio, Calmar ratio, max drawdown,
   win rate, profit factor, IC (Information Coefficient), ICIR,
@@ -13,7 +17,7 @@ Metrics reported (quant-standard):
 
 Usage:
     from backtest import Backtester, BacktestResult
-    result = Backtester().run(records)
+    result = Backtester(lookahead=15).run(records)
     result.summary()
 """
 
@@ -29,7 +33,6 @@ from scipy import stats
 
 
 TAKER_FEE_BPS = 4.0        # 0.04% Binance taker
-ANNUALISE_FACTOR = math.sqrt(365 * 24 * 3600 / 0.1)  # 10Hz ticks → annual
 
 
 # ---------------------------------------------------------------------------
@@ -41,14 +44,14 @@ class Trade:
     entry_price: float
     exit_price: float
     gross_pnl_bps: float
-    cost_bps: float
+    cost_bps: float            # round-trip: both entry and exit costs
     net_pnl_bps: float
 
 
 @dataclass
 class BacktestResult:
     trades: List[Trade]
-    equity_curve: List[float]  # cumulative return in bps
+    equity_curve: List[float]  # cumulative return in bps at each trade close
     timestamps: List[int]
 
     # Return metrics
@@ -114,6 +117,8 @@ class Record:
     ema_prob_up: float
     confidence: float
     actual_return_bps: float  # forward return at lookahead, in bps
+    ofi: float = 0.0          # order flow imbalance (for OFI baseline)
+    book_imbalance: float = 0.0  # (bid_vol - ask_vol) / total (for linear baseline)
 
 
 # ---------------------------------------------------------------------------
@@ -121,74 +126,69 @@ class Backtester:
     def __init__(
         self,
         taker_fee_bps: float = TAKER_FEE_BPS,
-        min_confidence: float = 0.0,   # filter trades below this confidence
+        min_confidence: float = 0.0,
+        lookahead: int = 15,
     ):
         self._fee = taker_fee_bps
         self._min_conf = min_confidence
+        self._lookahead = lookahead
 
     def run(self, records: List[Record]) -> BacktestResult:
-        if len(records) < 10:
-            raise ValueError("Need at least 10 records for backtest.")
+        """
+        Fixed-horizon backtest: enter on signal, exit after exactly
+        `lookahead` ticks. Trades are non-overlapping — no new entry
+        while a position is open. Both entry and exit costs are included.
+        """
+        if len(records) < self._lookahead + 10:
+            raise ValueError(f"Need at least {self._lookahead + 10} records.")
 
         trades: List[Trade] = []
-        equity: List[float] = [0.0]
-        timestamps: List[int] = [records[0].timestamp]
+        max_entry = len(records) - self._lookahead
+        i = 0
 
-        position: str = "FLAT"
-        entry_tick: int = 0
-        entry_price: float = 0.0
-        entry_side: str = ""
-
-        pnl_series: List[float] = []    # per-tick net P&L in bps
-
-        for i, rec in enumerate(records):
+        while i < max_entry:
+            rec = records[i]
             signal = rec.signal if rec.confidence >= self._min_conf else "FLAT"
-            spread_cost = (rec.spread / rec.mid_price) * 10_000 / 2  # half-spread bps
 
-            # Close position on signal flip or FLAT
-            if position != "FLAT" and (signal != position or i == len(records) - 1):
-                exit_price = rec.mid_price
+            if signal in ("LONG", "SHORT"):
+                exit_rec = records[i + self._lookahead]
+                entry_price = rec.mid_price
+                exit_price = exit_rec.mid_price
+
+                entry_spread_bps = (rec.spread / rec.mid_price) * 10_000 / 2
+                exit_spread_bps = (exit_rec.spread / exit_rec.mid_price) * 10_000 / 2
+                total_cost = (self._fee + entry_spread_bps) + (self._fee + exit_spread_bps)
+
                 raw = (exit_price - entry_price) / entry_price * 10_000
-                if position == "SHORT":
+                if signal == "SHORT":
                     raw = -raw
-                cost = self._fee + spread_cost  # exit cost
-                net = raw - cost
+                net = raw - total_cost
 
-                t = Trade(
-                    entry_tick=entry_tick,
-                    exit_tick=i,
-                    side=position,
+                trades.append(Trade(
+                    entry_tick=i,
+                    exit_tick=i + self._lookahead,
+                    side=signal,
                     entry_price=entry_price,
                     exit_price=exit_price,
                     gross_pnl_bps=raw,
-                    cost_bps=cost,
+                    cost_bps=total_cost,
                     net_pnl_bps=net,
-                )
-                trades.append(t)
-                pnl_series.append(net)
-                equity.append(equity[-1] + net)
-                timestamps.append(rec.timestamp)
-                position = "FLAT"
+                ))
+                i += self._lookahead  # non-overlapping: jump past this trade
             else:
-                pnl_series.append(0.0)
-                equity.append(equity[-1])
-                timestamps.append(rec.timestamp)
+                i += 1
 
-            # Open new position
-            if position == "FLAT" and signal in ("LONG", "SHORT"):
-                position = signal
-                entry_tick = i
-                entry_price = rec.mid_price
-                # entry cost deducted at open
-                entry_cost = self._fee + spread_cost
-                equity[-1] -= entry_cost
-                pnl_series[-1] -= entry_cost
+        # Equity curve at trade close ticks
+        equity: List[float] = [0.0]
+        timestamps: List[int] = [records[0].timestamp]
+        for t in trades:
+            equity.append(equity[-1] + t.net_pnl_bps)
+            timestamps.append(records[t.exit_tick].timestamp)
 
         # --- Performance metrics ---
         total_pnl = equity[-1]
         bnh = (records[-1].mid_price - records[0].mid_price) / records[0].mid_price * 10_000
 
-        # Sharpe / Sortino on per-trade returns
         trade_pnls = [t.net_pnl_bps for t in trades]
         sharpe = sortino = calmar = 0.0
         if len(trade_pnls) >= 2:
@@ -198,7 +198,6 @@ class Backtester:
             sharpe = (mu / sigma) * math.sqrt(len(trade_pnls)) if sigma > 0 else 0.0
             sortino = (mu / downside) * math.sqrt(len(trade_pnls))
 
-        # Max drawdown
         peak = 0.0
         max_dd = 0.0
         for e in equity:
@@ -209,7 +208,6 @@ class Backtester:
                 max_dd = dd
         calmar = (total_pnl / max_dd) if max_dd > 0 else 0.0
 
-        # Trade stats
         winners = [t.net_pnl_bps for t in trades if t.net_pnl_bps > 0]
         losers = [t.net_pnl_bps for t in trades if t.net_pnl_bps <= 0]
         win_rate = len(winners) / len(trades) if trades else 0.0
@@ -283,7 +281,6 @@ def build_records(
     Load collected .jsonl data, run feature engine + inference,
     and attach forward returns to each prediction.
     """
-    from pathlib import Path
     from feature_engine import FeatureEngine
     from inference import InferenceEngine
     from schemas import LOBSnapshot
@@ -327,6 +324,8 @@ def build_records(
             ema_prob_up=pred.ema_prob_up,
             confidence=pred.confidence,
             actual_return_bps=future_ret_bps,
+            ofi=pred.features.ofi,
+            book_imbalance=pred.features.book_imbalance,
         ))
 
     return records

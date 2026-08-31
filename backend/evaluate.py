@@ -5,7 +5,8 @@ walk-forward validation, and confusion matrix.
 Baselines compared:
   - Random:    coin-flip signal
   - Momentum:  buy if last-N-tick return > 0
-  - OFI-thr:   buy if EMA OFI > 0
+  - OFI-thr:   buy if raw OFI sign > 0 (no look-ahead)
+  - Linear:    logistic regression on [ofi, book_imbalance] (fit on train 70%)
   - LSTM:      our model
 
 Usage:
@@ -21,6 +22,8 @@ from typing import List
 
 import numpy as np
 from scipy import stats
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 
 from backtest import Backtester, Record, build_records
 
@@ -55,6 +58,50 @@ def _ic(records: List[Record]) -> float:
     actuals = [r.actual_return_bps for r in records]
     ic, _   = stats.spearmanr(probs, actuals)
     return float(ic) if not math.isnan(ic) else 0.0
+
+
+def _bootstrap_ic(
+    records: List[Record],
+    n_bootstrap: int = 1000,
+    block_size: int = 50,
+    ci: float = 0.95,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    """
+    Block bootstrap 95% CI for IC (Spearman rank correlation).
+
+    Standard bootstrap assumes i.i.d. samples — invalid for LOB data because
+    consecutive ticks are autocorrelated. Block bootstrap resamples contiguous
+    blocks of length `block_size`, preserving within-block autocorrelation.
+
+    block_size=50 = 5 seconds at 10 Hz, which exceeds the typical microstructure
+    autocorrelation half-life (~1–2 seconds for BTC on Binance).
+
+    Returns: (point_estimate, ci_lower, ci_upper)
+    """
+    probs   = np.array([r.ema_prob_up        for r in records])
+    actuals = np.array([r.actual_return_bps  for r in records])
+    n       = len(probs)
+
+    point_ic, _ = stats.spearmanr(probs, actuals)
+    point_ic    = float(point_ic) if not math.isnan(point_ic) else 0.0
+
+    rng      = np.random.default_rng(seed)
+    n_blocks = math.ceil(n / block_size)
+    max_start = n - block_size
+
+    boot_ics: List[float] = []
+    for _ in range(n_bootstrap):
+        starts  = rng.integers(0, max_start + 1, size=n_blocks)
+        indices = np.concatenate([np.arange(s, s + block_size) for s in starts])[:n]
+        r_ic, _ = stats.spearmanr(probs[indices], actuals[indices])
+        if not math.isnan(r_ic):
+            boot_ics.append(float(r_ic))
+
+    alpha = 1.0 - ci
+    lo = float(np.percentile(boot_ics, 100 * alpha / 2))
+    hi = float(np.percentile(boot_ics, 100 * (1 - alpha / 2)))
+    return point_ic, lo, hi
 
 
 def _calibration(records: List[Record], n_bins: int = 10):
@@ -113,14 +160,15 @@ def _momentum_records(records: List[Record], window: int = 5) -> List[Record]:
 
 
 def _ofi_records(records: List[Record], threshold: float = 0.0) -> List[Record]:
-    """Baseline: buy if OFI > threshold (sign of order flow imbalance)."""
-    # records don't carry raw OFI, so we use book_imbalance proxy via ema_prob_up direction
-    # In practice this baseline is run separately — here we approximate using direction of signal
+    """Baseline: buy if raw OFI > threshold, sell if OFI < -threshold."""
     out = []
     for r in records:
-        # Use book imbalance sign as naive OFI signal
-        prob = 0.65 if r.actual_return_bps > 0 else 0.35   # cheating version for demo
-        # Proper version: load OFI from features and threshold
+        if r.ofi > threshold:
+            prob = 0.65
+        elif r.ofi < -threshold:
+            prob = 0.35
+        else:
+            prob = 0.5
         out.append(Record(
             timestamp=r.timestamp,
             mid_price=r.mid_price,
@@ -129,6 +177,43 @@ def _ofi_records(records: List[Record], threshold: float = 0.0) -> List[Record]:
             ema_prob_up=prob,
             confidence=abs(prob - 0.5) * 2,
             actual_return_bps=r.actual_return_bps,
+            ofi=r.ofi,
+            book_imbalance=r.book_imbalance,
+        ))
+    return out
+
+
+def _linear_records(records: List[Record], train_frac: float = 0.70) -> List[Record]:
+    """
+    Baseline: logistic regression on [ofi, book_imbalance].
+    Fit on the first train_frac of records (in-sample), apply to all.
+    This is the standard linear microstructure signal — tests whether
+    the LSTM adds value beyond a simple linear feature combination.
+    """
+    n_train = max(10, int(len(records) * train_frac))
+    X = np.array([[r.ofi, r.book_imbalance] for r in records])
+    y = np.array([1 if r.actual_return_bps > 0 else 0 for r in records])
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X[:n_train])
+    X_all_scaled = scaler.transform(X)
+
+    clf = LogisticRegression(C=1.0, max_iter=1000, random_state=42)
+    clf.fit(X_scaled, y[:n_train])
+    probs = clf.predict_proba(X_all_scaled)[:, 1]
+
+    out = []
+    for r, prob in zip(records, probs):
+        out.append(Record(
+            timestamp=r.timestamp,
+            mid_price=r.mid_price,
+            spread=r.spread,
+            signal="LONG" if prob > 0.57 else "SHORT" if prob < 0.43 else "FLAT",
+            ema_prob_up=float(prob),
+            confidence=abs(float(prob) - 0.5) * 2,
+            actual_return_bps=r.actual_return_bps,
+            ofi=r.ofi,
+            book_imbalance=r.book_imbalance,
         ))
     return out
 
@@ -200,25 +285,27 @@ def walk_forward_eval(
 
 
 # ---------------------------------------------------------------------------
-def full_report(data_path: str) -> None:
-    bt = Backtester()
+def full_report(data_path: str, lookahead: int = 15, walkforward: bool = True) -> None:
+    bt = Backtester(lookahead=lookahead)
     random.seed(42)
 
     print("\n=== Loading records…")
-    records = build_records(data_path)
+    records = build_records(data_path, lookahead=lookahead)
     if len(records) < 50:
         print("ERROR: not enough records. Collect more data.")
         return
 
-    print(f"  {len(records)} records loaded\n")
+    print(f"  {len(records)} records loaded  (fixed-horizon lookahead={lookahead} ticks)\n")
 
-    # Walk-forward
-    print("=== Walk-Forward Validation")
-    walk_forward_eval(data_path)
+    # Walk-forward (slow on large datasets — skip with --no-walkforward)
+    if walkforward:
+        print("=== Walk-Forward Validation")
+        walk_forward_eval(data_path, lookahead=lookahead)
+    else:
+        print("=== Walk-Forward Validation  [skipped — pass without --no-walkforward to enable]")
 
     # Model metrics
     prec, rec, f1, tp, fp, fn, tn = _precision_recall(records)
-    ic  = _ic(records)
     acc = _accuracy(records)
 
     print(f"\n=== Model Performance")
@@ -226,8 +313,29 @@ def full_report(data_path: str) -> None:
     print(f"  Precision  {prec:.3f}  (of predicted UP, fraction that were UP)")
     print(f"  Recall     {rec:.3f}  (of actual UP, fraction we caught)")
     print(f"  F1         {f1:.3f}")
-    print(f"  IC         {ic:.4f}  (>0.05 = useful signal)")
     print(f"  Confusion  TP={tp} FP={fp} FN={fn} TN={tn}")
+
+    # IC with block bootstrap CI
+    print(f"\n=== IC Analysis  (block bootstrap, block=50 ticks, n=1000)")
+    n_train = int(len(records) * 0.70)
+    oos_records = records[n_train:]
+
+    ic_all,  lo_all,  hi_all  = _bootstrap_ic(records)
+    ic_oos,  lo_oos,  hi_oos  = _bootstrap_ic(oos_records)
+
+    # OOS IC for linear baseline (same 30% window, no in-sample advantage)
+    lin_oos = _linear_records(records)[n_train:]
+    ic_lin_oos, lo_lin_oos, hi_lin_oos = _bootstrap_ic(
+        [r for r in lin_oos],  # already has ema_prob_up from logistic regression
+    )
+
+    print(f"  {'Model':<18} {'IC (all)':>10}  {'95% CI':>18}  {'IC (OOS 30%)':>13}  {'95% CI':>18}")
+    print(f"  {'-'*82}")
+    print(f"  {'LSTM':<18} {ic_all:>10.4f}  [{lo_all:.4f}, {hi_all:.4f}]  "
+          f"{ic_oos:>13.4f}  [{lo_oos:.4f}, {hi_oos:.4f}]")
+    print(f"  {'Linear (OOS only)':<18} {'—':>10}  {'—':>18}  "
+          f"{ic_lin_oos:>13.4f}  [{lo_lin_oos:.4f}, {hi_lin_oos:.4f}]")
+    print(f"  note: Linear fitted on first 70% — OOS IC is a fair comparison")
 
     # Calibration
     cal = _calibration(records)
@@ -237,36 +345,56 @@ def full_report(data_path: str) -> None:
         bar = "█" * int(actual_p * 20)
         print(f"  {pred_p:>12.3f}  {actual_p:>12.3f}  {bar}")
 
+    # Build baseline record sets
+    lin_records  = _linear_records(records)
+    ofi_records  = _ofi_records(records)
+    mom_records  = _momentum_records(records)
+    rand_records = _random_records(records)
+
     # Backtests
     print(f"\n=== Backtest: LSTM Model")
     model_result = bt.run(records)
     print(model_result.summary())
 
-    print(f"\n=== Backtest: Random Baseline")
-    rand_result = bt.run(_random_records(records))
-    print(rand_result.summary())
+    print(f"\n=== Backtest: Linear Baseline (LogReg on [ofi, book_imbalance], train 70%)")
+    lin_result = bt.run(lin_records)
+    print(lin_result.summary())
+
+    print(f"\n=== Backtest: OFI-Threshold Baseline")
+    ofi_result = bt.run(ofi_records)
+    print(ofi_result.summary())
 
     print(f"\n=== Backtest: Momentum Baseline")
-    mom_result = bt.run(_momentum_records(records))
+    mom_result = bt.run(mom_records)
     print(mom_result.summary())
 
+    print(f"\n=== Backtest: Random Baseline")
+    rand_result = bt.run(rand_records)
+    print(rand_result.summary())
+
     # Comparison table
-    print(f"\n=== Strategy Comparison")
-    print(f"  {'Strategy':<18} {'P&L(bps)':>10} {'Sharpe':>8} {'MaxDD(bps)':>12} {'IC':>8}")
-    print(f"  {'-'*58}")
-    for name, r in [
-        ("LSTM (ours)", model_result),
-        ("Random",      rand_result),
-        ("Momentum",    mom_result),
+    print(f"\n=== Strategy Comparison  (lookahead={lookahead} ticks, taker fee={bt._fee} bps/side)")
+    print(f"  {'Strategy':<22} {'P&L(bps)':>10} {'Sharpe':>8} {'MaxDD(bps)':>12} {'IC (OOS)':>10} {'WinRate':>8}")
+    print(f"  {'-'*76}")
+    # Compute OOS IC with CI for each strategy
+    for name, r, oos_recs in [
+        ("LSTM (ours)",   model_result, records[n_train:]),
+        ("Linear*",       lin_result,   lin_oos),
+        ("OFI-threshold", ofi_result,   _ofi_records(records)[n_train:]),
+        ("Momentum",      mom_result,   _momentum_records(records)[n_train:]),
+        ("Random",        rand_result,  _random_records(records)[n_train:]),
     ]:
-        print(f"  {name:<18} {r.total_net_pnl_bps:>10.2f} {r.sharpe_ratio:>8.3f} "
-              f"{r.max_drawdown_bps:>12.2f} {r.ic:>8.4f}")
-    print(f"  {'Buy-and-Hold':<18} {model_result.bnh_pnl_bps:>10.2f} {'—':>8} {'—':>12} {'—':>8}")
+        ic_s, lo_s, hi_s = _bootstrap_ic(oos_recs)
+        print(f"  {name:<22} {r.total_net_pnl_bps:>10.2f} {r.sharpe_ratio:>8.3f} "
+              f"{r.max_drawdown_bps:>12.2f} {ic_s:>6.4f}±{(hi_s-lo_s)/2:.4f} {r.win_rate:>8.1%}")
+    print(f"  {'Buy-and-Hold':<22} {model_result.bnh_pnl_bps:>10.2f} {'—':>8} {'—':>12} {'—':>10} {'—':>8}")
+    print(f"  * Linear: OOS only (fitted on first 70% in-sample)")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", default="data/latest.jsonl")
     parser.add_argument("--lookahead", type=int, default=15)
+    parser.add_argument("--no-walkforward", action="store_true", help="Skip walk-forward validation (fast mode)")
     args = parser.parse_args()
-    full_report(args.data)
+    full_report(args.data, lookahead=args.lookahead, walkforward=not args.no_walkforward)
