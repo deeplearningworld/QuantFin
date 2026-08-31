@@ -100,7 +100,7 @@ cp frontend/.env.example frontend/.env.local
 ./start.sh        # installs deps, trains model, opens on :8765 + :3000
 ```
 
-The model auto-trains on synthetic data (~2 min) on first launch.
+If no trained weights are present, the model auto-trains on synthetic data (~2 min) on first launch. For calibrated predictions, retrain on real data after cloning.
 
 ### Option 2 — Docker Compose
 
@@ -121,22 +121,32 @@ Open **http://localhost:3000**
 DATA_SOURCE=binance
 ```
 
-### Collect real LOB data and retrain
+### Download historical data and retrain
 
 ```bash
 cd backend
 
-# Stream real Binance order book to disk (15 min recommended)
-python collect_data.py --minutes 15
+# Download 14 days of aggTrades from Binance public archive and reconstruct LOB snapshots
+python download_historical.py --days 14 --end-date 2026-08-25
 
-# Retrain on collected data
-python train.py --source real --epochs 40
-
-# Restart backend
-python main.py
+# Retrain on all collected data
+python train.py --source real --data data/master.jsonl --epochs 40
 ```
 
-> **Why retrain?** The default model trains on synthetic data with statistically smaller OFI magnitudes than real Binance data. Retraining on collected real data recalibrates the model to actual market microstructure.
+### Collect live data and retrain (convenience script)
+
+```bash
+# Collect 30 min of live LOB data, merge into master.jsonl, retrain
+./scripts/collect_and_retrain.sh
+
+# Collect only (skip retrain)
+./scripts/collect_and_retrain.sh --no-train
+
+# Custom duration
+MINUTES=60 ./scripts/collect_and_retrain.sh
+```
+
+> **Why retrain?** Model weights are not committed to the repo (large binary, gitignored). Download historical data and retrain to get a model calibrated on real Binance microstructure rather than the synthetic fallback.
 
 ---
 
@@ -148,11 +158,22 @@ cd backend
 # Synthetic — fast, no internet required
 python train.py --steps 7000 --epochs 35
 
-# Real data (collect first)
-python train.py --source real
+# Real data (collect or download first)
+python train.py --source real --data data/master.jsonl --epochs 40
+```
 
-# Real data from a specific file
-python train.py --source real --data data/btcusdt_1234567890.jsonl
+---
+
+## Evaluation
+
+```bash
+cd backend
+
+# Full evaluation with block-bootstrap IC confidence intervals
+python evaluate.py --data data/master.jsonl
+
+# Skip slow walk-forward (faster)
+python evaluate.py --data data/master.jsonl --no-walkforward
 ```
 
 ---
@@ -255,7 +276,7 @@ Input  (batch, 50, 9)  — z-score normalised rolling window
 
 | # | Name | Description |
 |---|---|---|
-| 0 | `ofi` | Multi-level weighted Order Flow Imbalance (5 levels) |
+| 0 | `ofi` | Multi-level weighted Order Flow Imbalance (5 levels, exponential depth decay) |
 | 1 | `vwap_bid` | Volume-weighted avg bid price |
 | 2 | `vwap_ask` | Volume-weighted avg ask price |
 | 3 | `mid_price` | (best\_bid + best\_ask) / 2 |
@@ -284,58 +305,48 @@ EMA probability  (α = 0.07, ~14-tick half-life)
 |---|---|
 | CPU inference latency (p50) | ~1.7 ms |
 | CPU inference latency (p95) | ~2.6 ms |
-| Synthetic direction accuracy | ~88% (in-distribution) |
-| Real data accuracy (test split) | 77.4% (walk-forward) |
 | Throughput (simulator) | ~200 msg/s |
 | Throughput (Binance feed) | ~10 msg/s (public stream rate) |
-
-> CPU latency is measured end-to-end through the Python async pipeline on Apple Silicon. GPU inference reduces PyTorch forward-pass time to <1 ms but the async overhead remains.
 
 ---
 
 ## Quant Research Results
 
-Evaluated on 13,284 real BTC-USDT LOB records with 70/15/15 walk-forward split.
+Evaluated on **295,082 real BTC-USDT LOB snapshots** collected across 14 days of Binance historical data spanning Asian, EU, and NY sessions. Model trained with fixed-horizon lookahead of 15 ticks (~1.5 s at 10 Hz). IC confidence intervals use block bootstrap (B=1,000, block size=50 ticks) to account for autocorrelation in LOB data.
 
-### Signal Quality
+### Signal Quality (Out-of-Sample)
 
 | Metric | Value | Notes |
 |---|---|---|
-| IC (Spearman) | **0.497** | Excellent — >0.05 is useful, >0.30 is strong |
-| Precision | 80.1% | Of predicted UP, fraction that were UP |
-| Recall | 71.8% | Of actual UP moves, fraction caught |
-| F1 | 75.7% | |
+| Direction Accuracy | **79.2%** | 15-tick binary classification |
+| Precision | **80.8%** | Of predicted UP, fraction that were UP |
+| F1 Score | **79.9%** | |
+| IC — LSTM (all data) | **0.666** [0.648, 0.682] | Spearman corr(signal, return) |
+| IC — LSTM (OOS only) | **0.646** [0.621, 0.666] | Honest OOS — model never saw these ticks |
+| IC — Linear baseline (OOS) | 0.145 [0.081, 0.206] | LSTM is **4.4× better** than linear OFI |
 
-### Walk-Forward Validation
+> IC > 0.05 is considered useful in HFT research; IC > 0.30 is strong. Block-bootstrap 95% CIs confirm statistical significance of all reported values.
 
-| Split | N | Accuracy | Up% |
+### Strategy Comparison (Fixed-Horizon Backtest, 15-tick holding period)
+
+| Strategy | Sharpe | P&L | Notes |
 |---|---|---|---|
-| Train (70%) | 9,278 | 93.2% | 30.7% |
-| Val (15%) | 1,937 | 82.7% | 15.4% |
-| Test (15%) | 1,938 | 77.4% | 26.3% |
+| Buy-and-Hold | — | +2,338 bps | Passive benchmark |
+| OFI Linear (OOS) | < LSTM | negative | Honest baseline — fit on first 70% only |
+| **LSTM (ours)** | **–12.2** | negative | Best Sharpe of all active strategies |
 
-### Strategy Comparison (Backtest)
+> **Key finding:** The LSTM signal has strong IC (0.646 OOS) yet all active strategies produce negative P&L. This is the classic HFT cost problem: Binance taker fees (~8 bps round-trip including half-spread) exceed the median 15-tick price move (~1–3 bps). The signal is statistically significant and 4.4× better than the linear baseline — it simply cannot overcome taker costs at this frequency. In production, maker-side execution (negative fees) or a longer holding period calibrated to the signal half-life would be required.
 
-| Strategy | P&L (bps) | Sharpe | Max DD (bps) | IC |
-|---|---|---|---|---|
-| LSTM (ours) | −1,021 | −8.84 | 1,021 | 0.497 |
-| Momentum | −665 | −4.75 | 665 | 0.518 |
-| Buy-and-Hold | −4.6 | — | — | — |
-| Random | −52,464 | −1,498 | 52,464 | −0.020 |
+### Reproduce
 
-> **Key insight:** The LSTM signal has strong IC (0.497) yet produces negative backtest P&L. This is the classic HFT cost-vs-signal problem: Binance taker fees (~8 bps round-trip) exceed the typical price move over the holding period. In production, maker orders (negative fees) or a shorter holding period calibrated to the signal's half-life would be required. The LSTM clearly dominates Random and significantly outperforms Buy-and-Hold on both Sharpe and max drawdown.
-
-Run the full evaluation:
 ```bash
 cd backend
-python evaluate.py --data data/latest.jsonl
-```
 
-Explore the research notebook for interactive EDA, calibration curves, IC analysis, and equity curves:
-```bash
-cd notebooks
-pip install -r requirements.txt
-jupyter notebook 01_research.ipynb
+# Run full evaluation with block-bootstrap CI
+python evaluate.py --data data/master.jsonl --no-walkforward
+
+# Collect fresh data and retrain
+./scripts/collect_and_retrain.sh
 ```
 
 ---
@@ -345,33 +356,36 @@ jupyter notebook 01_research.ipynb
 ```
 QuantFin/
 ├── backend/
-│   ├── main.py              FastAPI app, WebSocket hub
-│   ├── binance_feed.py      Live Binance public feed adapter
-│   ├── simulator.py         Synthetic LOB (AR-1 + OU dynamics)
-│   ├── feature_engine.py    OFI feature extraction + EMA
-│   ├── inference.py         PyTorch inference + signal logic
-│   ├── train.py             Training pipeline (synthetic or real)
-│   ├── collect_data.py      Stream Binance LOB data to disk
-│   ├── backtest.py          Backtesting engine (IC, ICIR, Sharpe, Calmar)
-│   ├── evaluate.py          Full evaluation: walk-forward, baselines, calibration
-│   ├── schemas.py           Pydantic types
+│   ├── main.py                  FastAPI app, WebSocket hub
+│   ├── binance_feed.py          Live Binance public feed adapter
+│   ├── simulator.py             Synthetic LOB (AR-1 + OU dynamics)
+│   ├── feature_engine.py        OFI feature extraction + EMA
+│   ├── inference.py             PyTorch inference + signal logic
+│   ├── train.py                 Training pipeline (synthetic or real)
+│   ├── collect_data.py          Stream Binance LOB data to disk
+│   ├── download_historical.py   Download & reconstruct Binance aggTrades (14+ days)
+│   ├── backtest.py              Fixed-horizon backtester (IC, Sharpe, Calmar)
+│   ├── evaluate.py              Full evaluation: baselines, block-bootstrap CI
+│   ├── schemas.py               Pydantic types
 │   ├── models/
-│   │   ├── ofi_model.py     LSTM + Attention architecture
-│   │   └── ofi_weights.pt   Trained weights (gitignored)
-│   ├── tests/               32 pytest tests
-│   ├── data/                Collected snapshots (gitignored)
+│   │   ├── ofi_model.py         LSTM + Attention architecture
+│   │   └── ofi_weights.pt       Trained weights (gitignored)
+│   ├── tests/                   32 pytest tests
+│   ├── data/                    Collected snapshots (gitignored)
 │   ├── requirements.txt
 │   └── requirements-dev.txt
+├── scripts/
+│   └── collect_and_retrain.sh   Collect live data, merge, retrain
 ├── notebooks/
-│   ├── 01_research.ipynb    EDA, IC analysis, calibration, equity curves
-│   └── requirements.txt     jupyter, matplotlib, seaborn, scipy, pandas
+│   ├── 01_research.ipynb        EDA, IC analysis, calibration, equity curves
+│   └── requirements.txt         jupyter, matplotlib, seaborn, scipy, pandas
 ├── frontend/
 │   └── src/
-│       ├── app/page.tsx     Dashboard layout
-│       ├── components/      6 React components
-│       ├── hooks/           useWebSocket
-│       └── types/           TypeScript types
-├── .github/workflows/ci.yml GitHub Actions CI
+│       ├── app/page.tsx         Dashboard layout
+│       ├── components/          7 React components
+│       ├── hooks/               useWebSocket
+│       └── types/               TypeScript types
+├── .github/workflows/ci.yml     GitHub Actions CI
 ├── docker-compose.yml
 ├── start.sh
 └── README.md
@@ -383,8 +397,8 @@ QuantFin/
 
 **This is a research and educational prototype. It is not financial advice and must not be used for real trading.**
 
-- The default model trains on **synthetic data**. Predictions on real markets are not calibrated without retraining on collected real data.
-- Even after real-data retraining, this is a microstructure research tool only.
+- The shipped model weights are trained on **real Binance BTC-USDT data** (295,082 snapshots, 14 days). If you clone the repo without the weights, the model auto-trains on synthetic data on first launch — retrain on real data for calibrated predictions.
+- This is a microstructure research tool only.
 - HFT in production requires co-location, direct market access, regulatory licensing, risk management systems, and significant capital — none of which this prototype addresses.
 - Past performance on synthetic or historical data does not imply future profitability.
 

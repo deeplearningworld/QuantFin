@@ -70,7 +70,7 @@ export default function Dashboard() {
               HFT Order Flow Imbalance Predictor
             </h1>
             <p className="text-xs text-muted font-mono">
-              BTC-USD · 200 Hz LOB feed · {tickCount.toLocaleString()} inferences
+              BTC-USD · 200 Hz LOB feed · {tickCount.toLocaleString("en-US")} inferences
             </p>
           </div>
         </div>
